@@ -141,10 +141,15 @@ class NetworkEngine:
         except KeyError:
             return link_id.upper()
 
-    def _log_locked(self, kind: str, message: str) -> None:
+    def _log_locked(
+        self,
+        kind: str,
+        message: str,
+        at_clock_ms: Optional[int] = None,
+    ) -> None:
         event = {
             "id": self._new_id_locked("e"),
-            "at_clock_ms": self._clock_ms_locked(),
+            "at_clock_ms": self._clock_ms_locked() if at_clock_ms is None else int(at_clock_ms),
             "kind": kind,
             "message": message,
         }
@@ -254,15 +259,22 @@ class NetworkEngine:
         action: str,
         delay_ms: int,
         reason: str = "",
+        anchor_clock_ms: Optional[int] = None,
     ) -> dict[str, Any]:
-        now_clock = self._clock_ms_locked()
+        # Commands triggered by an expiring predecessor are anchored to that
+        # predecessor's *original* deadline: a late scheduler must not push
+        # follow-up deadlines into the future.  Operator-triggered work has no
+        # anchor and is issued "now".
+        issued_at_clock = (
+            self._clock_ms_locked() if anchor_clock_ms is None else int(anchor_clock_ms)
+        )
         command = {
             "id": self._new_id_locked("c"),
             "link_id": link_id,
             "action": action,
             "status": "pending",
-            "issued_at_clock_ms": now_clock,
-            "execute_at_clock_ms": now_clock + max(0, int(delay_ms)),
+            "issued_at_clock_ms": issued_at_clock,
+            "execute_at_clock_ms": issued_at_clock + max(0, int(delay_ms)),
             "delay_ms": max(0, int(delay_ms)),
             "result": None,
             "reason": reason,
@@ -277,15 +289,26 @@ class NetworkEngine:
             "command-issued",
             f"{self._link_name_locked(link_id)} 已下发{action_text}命令，"
             f"将在演练时刻 {execute_at} ms 按原定时限生效。{reason}",
+            at_clock_ms=issued_at_clock,
         )
         return command
 
     def process_due_commands(self) -> list[dict[str, Any]]:
-        """Execute all commands whose original deadline has arrived."""
+        """Run the deterministic catch-up loop.
+
+        Pending commands are handled strictly by their original deadline order,
+        including commands newly issued by the reconciliation that follows each
+        execution.  Follow-up commands are anchored to the triggering command's
+        deadline, so a late makeup run reproduces exactly the same command
+        times, results and forwarding states as an on-time scheduler (for the
+        same operations at the same drill times).
+        """
 
         executed: list[dict[str, Any]] = []
         with self._lock:
-            while True:
+            # Defensive bound only; the "at most one pending command per link"
+            # planner plus the cycle guard make the cascade finite.
+            for _ in range(10_000):
                 now_clock = self._clock_ms_locked()
                 due = [
                     command
@@ -296,18 +319,36 @@ class NetworkEngine:
                 if not due:
                     break
                 due.sort(key=lambda item: (item["execute_at_clock_ms"], item["id"]))
-                for command in due:
-                    if command["status"] != "pending":
-                        continue
-                    self._execute_command_locked(command)
-                    executed.append(command)
-                self._reconcile_locked()
+                command = due[0]
+                if command["status"] != "pending":
+                    continue
+                effective_clock = int(command["execute_at_clock_ms"])
+                self._execute_command_locked(command, effective_clock)
+                executed.append(command)
+                # Any follow-up is a continuation of this exact deadline event
+                # and must be ordered against every pre-existing command.
+                self._reconcile_locked(anchor_clock_ms=effective_clock)
+            else:  # pragma: no cover - defensive guard
+                self._log_locked(
+                    "scheduler-error",
+                    "补跑命令级数超过保护上限 10000，已中止本轮以避免调度线程卡死。",
+                )
         return executed
 
-    def _execute_command_locked(self, command: dict[str, Any]) -> None:
-        now_clock = self._clock_ms_locked()
+    def _execute_command_locked(
+        self,
+        command: dict[str, Any],
+        effective_clock_ms: Optional[int] = None,
+    ) -> None:
+        # During a late catch-up the command logically takes effect at its
+        # original deadline; record that time so the page matches punctual runs.
+        effective_clock = (
+            int(command["execute_at_clock_ms"])
+            if effective_clock_ms is None
+            else int(effective_clock_ms)
+        )
         command["status"] = "executed"
-        command["executed_at_clock_ms"] = now_clock
+        command["executed_at_clock_ms"] = effective_clock
         link = self._link_locked(command["link_id"])
         link_name = link["name"]
 
@@ -318,13 +359,13 @@ class NetworkEngine:
                 message = f"{link_name} 的原定阻塞命令已到期；链路已拔出，实际保持 Down。"
             elif link["state"] == "forwarding":
                 link["state"] = "blocked"
-                link["last_changed_clock_ms"] = now_clock
+                link["last_changed_clock_ms"] = effective_clock
                 command["result"] = "blocked"
                 message = f"{link_name} 的阻塞命令按原定时刻生效，现已阻塞，不再转发广播。"
             else:
                 command["result"] = "already_blocked"
                 message = f"{link_name} 的原定阻塞命令已到期；链路此前已处于阻塞状态。"
-            self._log_locked("command-executed", message)
+            self._log_locked("command-executed", message, at_clock_ms=effective_clock)
             return
 
         # action == open
@@ -336,7 +377,7 @@ class NetworkEngine:
             # Highest-priority invariant: a stale command must never create a
             # Layer-2 forwarding loop.
             link["state"] = "blocked"
-            link["last_changed_clock_ms"] = now_clock
+            link["last_changed_clock_ms"] = effective_clock
             command["result"] = "safety_blocked"
             message = (
                 f"{link_name} 的原定开通命令已按时到期，但开通会形成转发环路；"
@@ -344,10 +385,10 @@ class NetworkEngine:
             )
         else:
             link["state"] = "forwarding"
-            link["last_changed_clock_ms"] = now_clock
+            link["last_changed_clock_ms"] = effective_clock
             command["result"] = "forwarding"
             message = f"{link_name} 的开通命令按原定时刻生效，现已实际转发。"
-        self._log_locked("command-executed", message)
+        self._log_locked("command-executed", message, at_clock_ms=effective_clock)
 
     # -------------------------------------------------------- reconciliation
 
@@ -370,7 +411,7 @@ class NetworkEngine:
                 target[link["id"]] = "forwarding"
         return target
 
-    def _reconcile_locked(self) -> None:
+    def _reconcile_locked(self, anchor_clock_ms: Optional[int] = None) -> None:
         target = self._target_states_locked()
 
         # Block first.  This is the break-before-make part of switchback and
@@ -387,6 +428,7 @@ class NetworkEngine:
                 "block",
                 link["block_delay_ms"],
                 "先阻塞备用/旧路径，再安全开通原线路。",
+                anchor_clock_ms=anchor_clock_ms,
             )
 
         # Open only when the edge is safe in the current forwarding graph and
@@ -403,7 +445,13 @@ class NetworkEngine:
             if self._open_conflicts_with_pending_commands_locked(link["id"]):
                 continue
             reason = "常用链路失联，启用可用备用链路。" if link["designated_backup"] else "安全条件已满足，恢复常用链路转发。"
-            self._issue_command_locked(link["id"], "open", link["open_delay_ms"], reason)
+            self._issue_command_locked(
+                link["id"],
+                "open",
+                link["open_delay_ms"],
+                reason,
+                anchor_clock_ms=anchor_clock_ms,
+            )
 
     # -------------------------------------------------------------- actions
 
